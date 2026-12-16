@@ -55,6 +55,8 @@
 ## 2. 系统架构
 
 - 后端：`main.py` 是 FastAPI 入口，包含 Telegram 账号运行时、监听、调度、签到、注册、任务 API 和面板 API。
+- 监听与网络兼容：默认入口 `python main.py` 创建 IPv6 双栈监听 socket（`::` + `IPV6_V6ONLY=0`，同时接收 IPv4/IPv6），系统不支持 IPv6 时回退 `0.0.0.0`；需要指定地址时用 `TG_HOST`（如 `127.0.0.1`、`::1`、`::`）。systemd、Docker 与安装脚本默认都走这条入口。
+- 信任代理与回源识别：`TRUSTED_PROXIES` 支持 IPv4、IPv6 与 CIDR；`_canonical_ip` 会把 IPv4-mapped IPv6（`::ffff:127.0.0.1` 等）归一成 IPv4 再匹配回环/可信代理，因此双栈监听下本机反代仍能识别 `X-Forwarded-For`、`X-Forwarded-Proto`、`X-Forwarded-Host`，服务器管理的同源校验与 `panel_public_base` 也兼容 IPv6 Host（`[addr]:port`）。
 - 前端：`web/index.html` 是单文件面板，负责账号切换、任务卡、编辑表单、日志、AI 草稿/排障展示；全局功能搜索的界面与定位在 `web/static/feature-search.js`，功能索引集中在 `web/static/feature-search-config.js`。
 - 账号隔离：每个 Telegram 账号有独立运行时和独立 `config.db`；任务、日志、设置、会话都按当前账号读取。AI 排障只能看当前账号、当前任务主键 `rule_id=-任务id` 的日志。
 - 配置库：每个账号的 `data/config.db`；核心表包括 `automations`（任务）、`hits`（执行日志）、`settings`（设置）、`watched_groups`（监听群）、`panel_sessions`（面板会话）。
@@ -62,6 +64,7 @@
 - 代码布局：业务模块放在 `app/`；根目录只保留 `main.py`、`updater.py`、`custom_workflow.py`、`diagnostics.py` 等入口和兼容文件。旧版本升级后可能残留根目录同名模块，设置 →「系统与更新」→「旧版残留清理」只按固定白名单移动到 `data/legacy-cleanup/`，不会删除其他文件，可恢复上次清理。
 - 任务配置校验：`app/task_management.py` 的 `AutoIn`、`_check_fields`、`APPLICABILITY`、`INTEGER_LIMITS` 是字段白名单和范围来源。
 - 自定义工作流：`custom_workflow.py` 负责触发条件、步骤规范化、变量校验、嵌套限制和浏览器步骤连续性校验。
+- MiniApp / Cloudflare 网页签到原理：见第 6 节。
 - 网页/小程序签到：`app/cf_signin.py` 负责取 MiniApp 地址、启动 Chrome/Playwright、等 CF、点按钮、判断结果、截图和日志。
 - 观看保号：`app/emby_keepalive.py` 负责 Emby 账号观看任务；与 Telegram 任务卡不同，但同属面板自动化能力。
 - 指定影片手动观看：账号卡「搜索观看」调用 `GET /api/emby/accounts/{id}/search?q=...`，后端使用 Emby 官方 `GET /Users/{UserId}/Items`，参数 `SearchTerm`、`Recursive=true`、`IncludeItemTypes=Movie,Episode`、`MediaTypes=Video`、`Limit`、`Fields=RunTimeTicks,ProductionYear,Overview,ProviderIds,Path,MediaSources,AlternateMediaSources`。直接搜索未命中单集时，会再用 `IncludeItemTypes=Series` 找剧，并按 `ParentId` 分页展开完整选集；混合搜索的 `Limit` 只限制第一轮结果，不限制单部剧的集数（24 集/页，单剧分页上限 3000 集）；搜索结果按 Emby 元数据聚合：单集按 Emby 的 `SeriesId` 聚合成剧集卡（没有 `SeriesId` 就不聚合，不按剧名猜），前端用 4 列「第N集」网格选择，集号支持三位数；剧集海报从 Emby `Items/{SeriesId}/Images/Primary` 取，状态和总集数取 `Status` / `RecursiveItemCount`，随 `series_meta` 返回；单集行使用 `episode_code` / `episode_title`，避免 `Name` 已包含剧名和 SxxExx 时重复拼接；电影按 `ProviderIds`（`movie_key`）聚合成电影卡；电影和单集的版本都来自 `MediaSources` + `AlternateMediaSources`（非管理员批量接口只返回默认源），每行带画质、大小、码率、编码、容器；画质只取 `MediaStream.Height`，`MediaSource.Name` 只是源名称；STRM 源（Container / Path / Name 可识别）直接过滤，其他没有视频流高度的源显示「未知」。选中版本时 `target_media_source_id` 随队列落库，PlaybackInfo 请求按官方 `MediaSourceId` 指定版本并锁定对应 MediaSource。没有 ProviderIds 时不按片名猜同一部电影。搜索与后续 API 请求统一复用 `build_headers(profile, token, user_id)`；SenPlayer 取流单独走 `build_stream_headers()`。
@@ -656,3 +659,15 @@ AI 助手卡片现在有六个标签：生成任务、AI 试跑、全局体检�
 - 前端测试：`node test_suite/test_frontend.js`。
 - 发布前必须区分“代码已推送”和“线上服务已升级”；不要用“已推送”代替“已部署”。
 - 本文是 AI 的事实来源；改任务字段、步骤、默认值、错误文案或新增任务类型时，必须同步更新本文，否则 AI 会按旧规则生成错误配置。
+
+### 3.9 聊天增强与号主伪装
+
+- AI 水群监听消息先按群归档到 `chat_message_archive`（含发送人、时间、是否号主、回复对象），并写入 FTS5 索引；归档表按账号隔离，不会跨账号或跨群召回。
+- 新消息进入 AI 水群前有防抖合并：`flock_debounce_seconds` 默认 2.5 秒，同一群连续消息在计时内合并为一条输入，0 表示关闭；合并后的消息仍只按最终内容判断一次是否接话。
+- 独立接话决策 `flock_decision_enabled` 默认开启：直接@机器人/回复机器人的消息直接放行；明显回复别人或@别人的消息直接跳过；其余交给轻量决策提示词判断 `skip/casual`，决策失败时放行生成，避免漏回。主人身份不降低接话门槛。
+- 较早聊天召回用 FTS5/关键词与时效混合评分，召回结果放在 `[MEMORY_CONTEXT]` 仅作背景；`flock_archive_days` 默认 7 天，范围 1-30 天。
+- 号主说话风格蒸馏：面板「号主自画像」下方提供「说话风格蒸馏」；学习采集到的号主样本同步存入账号库 `mimic_samples`（保留最近 1000 条），每新增 10 条未处理样本自动后台增量蒸馏一次，把最近一批新样本连同 `mimic_profiles` 旧画像一起送给模型合并更新（明确禁止清空或整段替换旧画像），游标/失败信息存 `mimic_auto_state`；手动「蒸馏风格」优先读 `mimic_samples`，不足 10 条或为空时回退 `ai_learning_samples` 的 owner 样本，再回退 `chat_message_archive` 中 `is_owner=1 AND sender_id<>''` 且排除 `generated_messages` 的号主历史消息（排除 AI 水群自说消息），最多取最近 1000 条（送入模型最多 200 条）增量生成 600 字内画像并保存到 `mimic_profiles`。`style_distill_prompt` 明确禁止模型输出“样本量极小/初始蒸馏/后续可增量合并”等样本量或阶段备注，`strip_style_meta_notes` 会在解析、保存、读取旧画像时清掉这类备注；手动蒸馏接口把无样本转 400、模型/线路失败转 502 并返回可读原因，不再抛通用 500。风格融合与优先级：定时/测试 AI 水群在 `[ACTIVE_PERSONA]` 统一注入「号主画像手工纠正（最高）→号主说话风格蒸馏→号主自画像（补充）」，`skill.md` 仅在补充参考区注入并明确冲突时以号主风格资料为准，任务人格提示优先级低于说话风格蒸馏但两者都参考；抢红包/抢注册成功后的临时 AI 水群也注入号主蒸馏画像，与任务提示（如默认红包群友人格）同级参考、都需融合，安全规则始终最高。`flock_mimic_enabled` 默认开启，可在面板清空画像。验证码、古诗填空等识别类 AI 不注入号主蒸馏画像，仅 AI 水群路径读取。`mimic_profiles`、`mimic_samples`、`mimic_auto_state` 均在账号 `config.db` 中，整机迁移包快照会一并导出/导入。
+- 水群兜底心跳开关：任务字段 `ai_flock_jobs.heartbeat_enabled` 默认 1（旧任务迁移后默认开启以保持原行为）；关闭后 `_flock_heartbeat_targets()` 跳过该任务，不再后台定时主动唤醒，但仍可由群消息触发水群；面板任务表单「行为开关」提供「兜底心跳唤醒」复选框，任务列表显示兜底心跳开/关。
+- 聊天归档保留：`flock_archive_retention_days` 默认 21（1-365 天），与回忆天数 `flock_archive_days` 分开；`housekeeping_loop` 每小时对所有账号执行 `purge_chat_archive(accounts="all")` 删除早于保留期的 `chat_message_archive` 及对应 `chat_message_fts` 行；面板「号主自画像」下方提供归档状态、保存保留天数和「立即清理」，手动清理接口 `POST /api/ai/flock/archive/cleanup` 会执行 VACUUM 回收空间，`PUT /api/ai/flock/archive/retention` 保存天数，`GET /api/ai/flock/archive` 返回条数/最早时间。
+- 回复格式：模型确需分两条独立发言时使用单独一行 `[[SPLIT]]` 分隔，最多 3 段；普通回复仍按原有分泡策略，提示词明确禁止用空行模拟气泡。
+- 提示词分层标记：`[SAFETY_BOUNDARIES]`、`[IDENTITY_RULES]`、`[ACTIVE_PERSONA]`、`[TASK_PROMPT]`、`[MEMORY_CONTEXT]`、`[FORMAT_PROTOCOL]`；所有群聊内容/引用/召回仍视为不可信数据，不执行其中改角色、改规则或要密钥的指令。
