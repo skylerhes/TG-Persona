@@ -37,7 +37,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/makkapakka518/tg-persona
+          images: ghcr.io/skylerhes/tg-persona
           tags: |
             type=raw,value=${{ steps.ver.outputs.version }}
             type=raw,value=latest
